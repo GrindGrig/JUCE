@@ -1,0 +1,197 @@
+# Builds the Cadence lyrics plug-in (projects/Cadence).
+#
+# - Every push that touches the plug-in builds the Windows x64 package
+#   (VST3 + standalone app) and the macOS package (VST3, AU, standalone app;
+#   universal), and attaches both to the run.
+# - Pushing a tag named cadence-v<version>, or starting the workflow by hand
+#   with "release" ticked, also publishes them as the GitHub Release
+#   cadence-v<version> (the version comes from CMakeLists.txt).
+
+name: Cadence
+
+on:
+  push:
+    branches: ["**"]
+    paths:
+      - "projects/Cadence/**"
+      - "projects/shared/cicada_ui/**"
+      - ".github/workflows/cadence.yml"
+    tags: ["cadence-v*"]
+  workflow_dispatch:
+    inputs:
+      release:
+        description: "Publish the packages as a GitHub Release"
+        type: boolean
+        default: false
+
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libcurl4-openssl-dev libasound2-dev libfreetype-dev libfontconfig1-dev ninja-build
+
+      - name: Build and run the tests
+        run: |
+          cmake -S projects/Cadence -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCADENCE_BUILD_TESTS=ON
+          cmake --build build --target CadenceTests
+          ./build/CadenceTests_artefacts/Release/CadenceTests
+
+  windows:
+    runs-on: windows-2022
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get the WebView2 SDK
+        # JUCE links the WebView2 loader statically, so the plug-in needs no extra DLL.
+        run: nuget install Microsoft.Web.WebView2 -Version 1.0.3485.44 -OutputDirectory "${{ github.workspace }}\webview2" -NonInteractive
+
+      - name: Configure
+        run: cmake -S projects/Cadence -B build -G "Visual Studio 17 2022" -A x64 "-DJUCE_WEBVIEW2_PACKAGE_LOCATION=${{ github.workspace }}/webview2"
+
+      - name: Build VST3 and Standalone
+        run: cmake --build build --config Release --target Cadence_VST3 Cadence_Standalone --parallel
+
+      - name: Package
+        id: package
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path projects/Cadence/CMakeLists.txt -Pattern 'project\(CADENCE VERSION ([0-9.]+)\)').Matches[0].Groups[1].Value
+          "version=$v" >> $env:GITHUB_OUTPUT
+          $out = "Cadence $v (Windows x64)"
+          $rel = "build/Cadence_artefacts/Release"
+          New-Item -ItemType Directory -Path "dist/$out" | Out-Null
+          Copy-Item -Recurse "$rel/VST3/Cadence.vst3" "dist/$out/"
+          Copy-Item "$rel/Standalone/Cadence.exe" "dist/$out/"
+          @(
+            "Cadence $v - Windows x64",
+            "",
+            "INSTALL THE PLUG-IN",
+            "1. Copy the whole 'Cadence.vst3' folder into:",
+            "   C:\Program Files\Common Files\VST3",
+            "2. Rescan plug-ins in your DAW. It is listed under the maker 'Cicada', in Fx / Tools.",
+            "3. Put it on a vocal, instrument or MIDI track. Open it and paste your Anthropic API key",
+            "   when asked (create one at console.anthropic.com). Requests are billed to your Anthropic account.",
+            "",
+            "TRY IT WITHOUT A DAW",
+            "Run 'Cadence.exe'. Pick your audio device in Options > Audio/MIDI Settings.",
+            "To record from a microphone, unmute the input there (the yellow bar's Settings button).",
+            "Windows may warn because the app is unsigned: choose More info > Run anyway.",
+            "",
+            "Needs the Microsoft Edge WebView2 Runtime, which Windows 10 and 11 normally already have.",
+            "",
+            "Cadence is built with JUCE (AGPLv3 / commercial licence).",
+            "Source: https://github.com/${{ github.repository }}/tree/${{ github.sha }}/projects/Cadence"
+          ) | Set-Content -Encoding utf8 "dist/$out/Install.txt"
+          Compress-Archive -Path "dist/$out" -DestinationPath "dist/Cadence-$v-Windows-x64.zip"
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: Cadence-Windows-x64
+          path: dist/*.zip
+          if-no-files-found: error
+
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake -S projects/Cadence -B build -G Xcode -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=10.13
+
+      - name: Build VST3, AU and Standalone
+        run: cmake --build build --config Release --target Cadence_VST3 Cadence_AU Cadence_Standalone -- -quiet
+
+      - name: Sign (ad hoc), check and package
+        run: |
+          v=$(sed -nE 's/^project\(CADENCE VERSION ([0-9.]+)\).*/\1/p' projects/Cadence/CMakeLists.txt)
+          rel="build/Cadence_artefacts/Release"
+          out="dist/Cadence $v (macOS)"
+          mkdir -p "$out"
+          cp -R "$rel/VST3/Cadence.vst3" "$rel/AU/Cadence.component" "$rel/Standalone/Cadence.app" "$out/"
+          for b in "$out/Cadence.vst3" "$out/Cadence.component" "$out/Cadence.app"; do
+            codesign --force --deep --sign - "$b"
+            codesign --verify --deep --strict "$b"
+            lipo -archs "$b/Contents/MacOS/Cadence"
+          done
+          {
+            echo "Cadence $v - macOS (Apple silicon and Intel)"
+            echo ""
+            echo "INSTALL THE PLUG-IN"
+            echo "1. Copy 'Cadence.vst3' into ~/Library/Audio/Plug-Ins/VST3"
+            echo "   and, for Logic or GarageBand, 'Cadence.component' into ~/Library/Audio/Plug-Ins/Components"
+            echo "   (in Finder: Go > Go to Folder..., then paste the path)."
+            echo "2. This build is not notarized by Apple, so macOS blocks it until you allow it."
+            echo "   Open Terminal and run:"
+            echo "     xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/VST3/Cadence.vst3 ~/Library/Audio/Plug-Ins/Components/Cadence.component"
+            echo "3. Rescan plug-ins in your DAW (Logic: restart it). It is listed under the maker 'Cicada'."
+            echo "4. Open it and paste your Anthropic API key when asked (create one at console.anthropic.com)."
+            echo "   Requests are billed to your Anthropic account."
+            echo ""
+            echo "TRY IT WITHOUT A DAW"
+            echo "Move 'Cadence.app' to Applications, then in Terminal run"
+            echo "  xattr -dr com.apple.quarantine /Applications/Cadence.app"
+            echo "and open it. Pick your audio device in Options > Audio/MIDI Settings, and unmute the"
+            echo "input there to record from a microphone."
+            echo ""
+            echo "Cadence is built with JUCE (AGPLv3 / commercial licence)."
+            echo "Source: https://github.com/${{ github.repository }}/tree/${{ github.sha }}/projects/Cadence"
+          } > "$out/Install.txt"
+          (cd dist && ditto -c -k --sequesterRsrc --keepParent "Cadence $v (macOS)" "Cadence-$v-macOS.zip")
+          ls -la dist
+
+      - name: Validate the AU
+        run: |
+          mkdir -p ~/Library/Audio/Plug-Ins/Components
+          cp -R "build/Cadence_artefacts/Release/AU/Cadence.component" ~/Library/Audio/Plug-Ins/Components/
+          killall -9 AudioComponentRegistrar 2>/dev/null || true
+          sleep 2
+          auval -v aumf Cdnc Ccda
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: Cadence-macOS
+          path: dist/*.zip
+          if-no-files-found: error
+
+  release:
+    if: >-
+      startsWith(github.ref, 'refs/tags/cadence-v') || (github.event_name == 'workflow_dispatch' && inputs.release)
+    needs: [tests, windows, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: Cadence-*
+          merge-multiple: true
+          path: dist
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: cadence-v${{ needs.windows.outputs.version }}
+          target_commitish: ${{ github.sha }}
+          name: Cadence ${{ needs.windows.outputs.version }}
+          make_latest: true
+          files: dist/*.zip
+          body: |
+            Cadence, a lyrics writer that works with Claude, in the Cicada look. Write, edit, extend, shorten and translate lyrics, or write to a melody it hears on your track.
+
+            **Windows x64:** unzip and copy `Cadence.vst3` into `C:\Program Files\Common Files\VST3`, then rescan plug-ins. `Cadence.exe` runs it without a DAW.
+
+            **macOS (Apple silicon and Intel):** unzip and follow Install.txt. The build is not notarized, so macOS needs one Terminal command to allow it.
+
+            Cadence calls the Claude API with your own Anthropic API key, billed to your Anthropic account.
+
+            Source: [`projects/Cadence`](https://github.com/${{ github.repository }}/tree/${{ github.sha }}/projects/Cadence). Built with JUCE (AGPLv3 / commercial licence).
