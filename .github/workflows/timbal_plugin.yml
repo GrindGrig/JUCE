@@ -24,7 +24,8 @@ jobs:
           - name: Windows x64
             os: windows-latest
             artifact: TiMBAL-VST3-Windows-x64
-            configure: -A x64
+            # static C++ runtime, so the plug-in loads without the Visual C++ Redistributable installed
+            configure: '-A x64 "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded$<$<CONFIG:Debug>:Debug>"'
             targets: TiMBAL_VST3
           - name: macOS universal
             os: macos-latest
